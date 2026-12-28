@@ -1,0 +1,13 @@
+﻿# K.39.5 Stage 1 (LARP_AMBIENT_ALONE only) Manifest
+MODIFIED_INTENTIONAL_STAGE1 | 13A8A0A59B450D6EC943E55749BBA05C15C18680EAEBE713EF3E30AE9A6E763C | 66166 B | ambient.rs | C:\Users\Admin\Desktop\acontese-041-src\acontese-amd-legacy-v0.4.1-fontes\engine\crates\larp-gpu\src\ambient.rs
+INTACT | 1B1317585EBC1B5E1D45077EB5CD66FB168F60C3B8B8BB987383A40FB7DD0E5D | 489661 B | draw.rs | C:\Users\Admin\Desktop\acontese-041-src\acontese-amd-legacy-v0.4.1-fontes\engine\crates\larp-gpu\src\draw.rs
+INTACT | AD0873F5B05123233C30EE617751A3B92EE8E58E862A1F8FA860B847FD064E9D | 14106 B | floats.rs | C:\Users\Admin\Desktop\acontese-041-src\acontese-amd-legacy-v0.4.1-fontes\engine\crates\larp-shader\src\emit\floats.rs
+INTACT | 1E3238312482E216788D2C87B35B9FA314FF23769A8C7B24E85A552D8C4642C1 | 46992 B | legacy.rs | C:\Users\Admin\Desktop\acontese-041-src\acontese-amd-legacy-v0.4.1-fontes\engine\crates\larp-shader\src\emit\legacy.rs
+INTACT | EAD19E0A7B2A98F548A0650393DC779D881E49A59B6CFEEE0FAE34D70C51AA41 | 7323 B | lib.rs | C:\Users\Admin\Desktop\acontese-041-src\acontese-amd-legacy-v0.4.1-fontes\engine\crates\larp-gpu\src\lib.rs
+INTACT | 53BA2A78AD2B2AD01E5ECED3D29E53A1BA56085DAEA23BDDBBB799E7BBADD37B | 5344 B | water.rs | C:\Users\Admin\Desktop\acontese-041-src\acontese-amd-legacy-v0.4.1-fontes\engine\crates\larp-shader\src\emit\legacy\water.rs
+INTACT | C67F98C693AFEB8FBE9F65F1F57D0362DCF2EDD2B141FCED341C2385EB3DF4B3 | 32971 B | waterfix.rs | C:\Users\Admin\Desktop\acontese-041-src\acontese-amd-legacy-v0.4.1-fontes\engine\crates\larp-gpu\src\waterfix.rs
+INTACT | 774CCFCA7309199104C6DC124B4A177D7BAD9E0CDC928B109D47547A650A11CB | 207 B | ambient_live.txt | C:\Program Files (x86)\GTA6.Xbox.v1.0.2.1-CYBERLEEK\AconteseAMDLegacy\ambient_live.txt
+INTACT | D9CB77C49E5E498FCFDA287B333749B55D941A04AD372656E839DA14F8031BBC | 76 B | skip.txt | C:\Program Files (x86)\GTA6.Xbox.v1.0.2.1-CYBERLEEK\AconteseAMDLegacy\skip.txt
+INTACT | D2D470F54636E0A31A1D71AD2635CFC2E74E49DDFA2E0D80534B20304AA45F3B | 2459 B | skip_fog_test.txt | C:\Program Files (x86)\GTA6.Xbox.v1.0.2.1-CYBERLEEK\AconteseAMDLegacy\skip_fog_test.txt
+INTACT | 95EBDCE5C5B7680F44DD6CB30BDD46F89998B3327558DE9C404A455F0E604307 | 532 B | tc_o2a.txt | C:\Program Files (x86)\GTA6.Xbox.v1.0.2.1-CYBERLEEK\AconteseAMDLegacy\tc_o2a.txt
+INTACT | 150A36DC8728680C8FF65650A0F73FB56DC5226A958F88472A8DB4A43F88BC65 | 287 B | visual_1c.txt | C:\Program Files (x86)\GTA6.Xbox.v1.0.2.1-CYBERLEEK\AconteseAMDLegacy\visual_1c.txt

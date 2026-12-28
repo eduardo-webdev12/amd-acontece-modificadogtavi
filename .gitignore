@@ -1,0 +1,17 @@
+/logs/
+/logs_otimizador/
+/cache/
+/sessoes/
+/backup/
+/checkpoints/
+/copias_registro/
+*.log
+*.bak*
+*.tmp
+AconteseAMDLegacy.toml
+options.ini
+controls.ini
+ambient_live.txt
+pipelines_do_jogo.txt
+
+K40_SOURCE_RECOVERY/active_source_full/target/

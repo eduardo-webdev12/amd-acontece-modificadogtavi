@@ -1,0 +1,9 @@
+cascadeshadows.maxCascades 1
+screenshadownear.numsamplesmin 8
+screenshadownear.numsamplesmax 8
+screenshadowfar.numsamplesmin 8
+screenshadowfar.numsamplesmax 8
+worldheightshadow.numsamplesmax 4
+imposter.trees.verticalsplit.maxdistance 56
+misc.fog.precision 0.5
+misc.fog.precision_low 0.3

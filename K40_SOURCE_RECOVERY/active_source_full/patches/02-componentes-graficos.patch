@@ -1,0 +1,830 @@
+diff --git a/crates/larp-gpu/src/mip_bias.rs b/crates/larp-gpu/src/mip_bias.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/larp-gpu/src/mip_bias.rs
+@@ -0,0 +1,389 @@
++//! `LARP_MIP_BIAS`: an opt-in texture LOD bias added to the samplers the title
++//! makes (`CreateSampler` and `CreateSamplerX`), off by default. Unset or
++//! empty: the title's own bias, the descriptor untouched.
++//!
++//! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
++//!   = NativeBias + log2(render width / display width) - 1.0`): the title's
++//!   bias plus `log2(ratio) - 1`, only while an upscaler (DLSS/FSR) is active
++//!   (else nothing). At 720 to 1080, 1440, 2160: -1.585, -2.0, -2.585.
++//! - `auto-soft`: `log2(ratio)` only (the guide's bound when `auto` flickers;
++//!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
++//! - a number (`-1.5`, `0.5`): that offset.
++//!
++//! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
++//! on top of any in-game `manual_mip_bias` or title upscaler bias already
++//! written into the descriptor) and the sum is clamped to the D3D12 range.
++//! Kept as the title made them: comparison samplers, minimum and maximum
++//! reduction samplers, samplers whose LOD range is flat (no mip filter, or
++//! `min_lod >= max_lod`), and point samplers (point minification and
++//! magnification, not anisotropic).
++//!
++//! Timing: `auto` and `auto-soft` read the active render/display ratio at the
++//! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
++//! populate the ratio). Samplers created before the first upscaler reset or
++//! dispatch receive offset `0.0` until recreated; static samplers in root
++//! signatures are not touched. One INFO line logs the mode; once, after 30 s
++//! or 256 samplers, a second logs the histogram of incoming title biases and
++//! changed/kept counts, after which the enabled path is lock-free.
++
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++use windows::Win32::Graphics::Direct3D12::*;
++
++/// The environment variable name.
++pub(crate) const SWITCH: &str = "LARP_MIP_BIAS";
++
++/// Samplers seen after which the summary is logged (or [`SUMMARY_AFTER`]).
++const SUMMARY_SAMPLERS: u64 = 256;
++const SUMMARY_AFTER: Duration = Duration::from_secs(30);
++/// The most an offset can be (the D3D12 range's size).
++const MAX_OFFSET: f32 = 16.0;
++
++/// The scene's width over the display's width while DLSS/FSR is active, as f32
++/// bits (`0`: upscaler off or unknown). Updated by `crate::dlss` via [`set_scale`].
++static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
++/// Set once the one-time histogram summary has been logged so steady-state
++/// sampler creation never touches the stats mutex.
++static SUMMARISED: AtomicBool = AtomicBool::new(false);
++
++#[derive(Debug, Clone, Copy, PartialEq)]
++pub(crate) enum Mode {
++    Off,
++    Auto,
++    AutoSoft,
++    Offset(f32),
++}
++
++/// The mode a value names; anything unreadable is off.
++pub(crate) fn parse(value: &str) -> Mode {
++    let value = value.trim();
++    if value.eq_ignore_ascii_case("auto") {
++        return Mode::Auto;
++    }
++    if value.eq_ignore_ascii_case("auto-soft") {
++        return Mode::AutoSoft;
++    }
++    match value.parse::<f32>() {
++        Ok(v) if v.is_finite() => Mode::Offset(v.clamp(-MAX_OFFSET, MAX_OFFSET)),
++        _ => Mode::Off,
++    }
++}
++
++/// The mode configured by `LARP_MIP_BIAS` at startup.
++fn mode() -> Mode {
++    static MODE: OnceLock<Mode> = OnceLock::new();
++    *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
++}
++
++/// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
++/// and `auto-soft`. Pass `Some(render_width / display_width)` while an
++/// upscaler is active, or `None` when off.
++pub(crate) fn set_scale(ratio: Option<f32>) {
++    let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
++    RENDER_RATIO.store(bits, Relaxed);
++}
++
++fn render_ratio() -> Option<f32> {
++    let bits = RENDER_RATIO.load(Relaxed);
++    (bits != 0).then(|| f32::from_bits(bits))
++}
++
++fn describe(mode: Mode) -> String {
++    match mode {
++        Mode::Off => "off, the title's own bias".into(),
++        Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0".into(),
++        Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0".into(),
++        Mode::Offset(v) => format!("offset {v:+.3}"),
++    }
++}
++
++/// The offset to add for `mode`, given the scene's width over the display's
++/// (`None`: upscaler off). Always finite.
++pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
++    let log = |ratio: Option<f32>| ratio.filter(|r| r.is_finite() && *r > 0.0).map(f32::log2);
++    let v = match mode {
++        Mode::Off => 0.0,
++        Mode::Auto => log(ratio).map_or(0.0, |l| l - 1.0),
++        Mode::AutoSoft => log(ratio).unwrap_or(0.0),
++        Mode::Offset(v) => v,
++    };
++    if v.is_finite() {
++        v.clamp(-MAX_OFFSET, MAX_OFFSET)
++    } else {
++        0.0
++    }
++}
++
++/// What became of one sampler.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Verdict {
++    Changed,
++    /// The offset was 0 or the sum clamped back to the same bias.
++    Same,
++    Comparison,
++    Reduction,
++    FlatLod,
++    Point,
++}
++
++/// `desc` with `offset` added to its bias, or as it was when it is one of the
++/// kinds kept.
++fn apply(mut desc: D3D12_SAMPLER_DESC, offset: f32) -> (D3D12_SAMPLER_DESC, Verdict) {
++    let filter = desc.Filter.0;
++    let reduction = (filter >> 7) & 3;
++    let verdict = if reduction == 1 || desc.ComparisonFunc != D3D12_COMPARISON_FUNC_NEVER {
++        Verdict::Comparison
++    } else if reduction != 0 {
++        Verdict::Reduction
++    } else if desc.MinLOD >= desc.MaxLOD {
++        Verdict::FlatLod
++    } else if filter & 0x40 == 0 && filter & 0x14 == 0 {
++        Verdict::Point
++    } else if offset == 0.0 {
++        Verdict::Same
++    } else {
++        let bias = if desc.MipLODBias.is_nan() { 0.0 } else { desc.MipLODBias };
++        let new = (bias + offset).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
++        if new == desc.MipLODBias {
++            Verdict::Same
++        } else {
++            desc.MipLODBias = new;
++            Verdict::Changed
++        }
++    };
++    (desc, verdict)
++}
++
++/// Bucket edges of the title's own biases (upper bounds, the last open).
++const EDGES: [f32; 6] = [-1.0, -0.5, -0.01, 0.01, 0.5, 1.0];
++const LABELS: [&str; 7] = ["<-1", "-1..-0.5", "-0.5..0", "0", "0..0.5", "0.5..1", ">1"];
++
++#[derive(Default)]
++struct Stats {
++    first: Option<Instant>,
++    announced: bool,
++    summarised: bool,
++    total: u64,
++    buckets: [u64; 7],
++    changed: u64,
++    same: u64,
++    kept: [u64; 4],
++}
++
++impl Stats {
++    fn add(&mut self, own: f32, verdict: Verdict) {
++        self.total += 1;
++        let own = if own.is_nan() { 0.0 } else { own };
++        self.buckets[EDGES.iter().position(|&e| own < e).unwrap_or(EDGES.len())] += 1;
++        match verdict {
++            Verdict::Changed => self.changed += 1,
++            Verdict::Same => self.same += 1,
++            Verdict::Comparison => self.kept[0] += 1,
++            Verdict::Reduction => self.kept[1] += 1,
++            Verdict::FlatLod => self.kept[2] += 1,
++            Verdict::Point => self.kept[3] += 1,
++        }
++    }
++
++    fn summary(&self) -> String {
++        let hist = LABELS
++            .iter()
++            .zip(self.buckets)
++            .map(|(l, n)| format!("{l}: {n}"))
++            .collect::<Vec<_>>()
++            .join(", ");
++        format!(
++            "LARP_MIP_BIAS: {} samplers; the title's own biases {hist}; changed {}, unchanged by the sum {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}",
++            self.total, self.changed, self.same, self.kept[0], self.kept[1], self.kept[2], self.kept[3]
++        )
++    }
++}
++
++fn stats() -> &'static Mutex<Stats> {
++    static STATS: OnceLock<Mutex<Stats>> = OnceLock::new();
++    STATS.get_or_init(Mutex::default)
++}
++
++/// The console decoder still applies its older DLSS-only offset. Recover
++/// the incoming bias before applying this module's policy.
++fn console_desc(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
++    let mut desc = crate::sampler::console(words);
++    desc.MipLODBias = f32::from_bits(words[11]);
++    desc
++}
++
++pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
++    adjust(console_desc(words))
++}
++
++/// The sampler the title made, with the switch's offset on its bias. Off (the
++/// default): `desc` as it came, at the cost of one `OnceLock` read.
++pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
++    let mode = mode();
++    if mode == Mode::Off {
++        return desc;
++    }
++    let ratio = render_ratio();
++    let (out, verdict) = apply(desc, offset(mode, ratio));
++    if SUMMARISED.load(Relaxed) {
++        return out;
++    }
++    let mut stats = stats().lock().unwrap_or_else(|e| e.into_inner());
++    let first = *stats.first.get_or_insert_with(Instant::now);
++    if !stats.announced {
++        stats.announced = true;
++        tracing::info!(
++            "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {})",
++            describe(mode),
++            offset(mode, ratio),
++            ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"))
++        );
++    }
++    stats.add(desc.MipLODBias, verdict);
++    if !stats.summarised && (stats.total >= SUMMARY_SAMPLERS || first.elapsed() >= SUMMARY_AFTER) {
++        stats.summarised = true;
++        SUMMARISED.store(true, Relaxed);
++        tracing::info!("{}", stats.summary());
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn desc(words: impl FnOnce(&mut [u32; 27])) -> D3D12_SAMPLER_DESC {
++        let mut w = [0u32; 27];
++        w[1] = 1; // bilinear
++        w[2] = 1;
++        w[3] = 2; // linear mips
++        w[10] = 1000.0f32.to_bits();
++        words(&mut w);
++        console_desc(&w)
++    }
++
++    #[test]
++    fn the_switch_parses() {
++        assert_eq!(parse(""), Mode::Off);
++        assert_eq!(parse("nonsense"), Mode::Off);
++        assert_eq!(parse("NaN"), Mode::Off);
++        assert_eq!(parse("inf"), Mode::Off);
++        assert_eq!(parse(" auto "), Mode::Auto);
++        assert_eq!(parse("AUTO-SOFT"), Mode::AutoSoft);
++        assert_eq!(parse("-1.5"), Mode::Offset(-1.5));
++        assert_eq!(parse("0.5"), Mode::Offset(0.5));
++        assert_eq!(parse("-99"), Mode::Offset(-MAX_OFFSET));
++    }
++
++    #[test]
++    fn the_offsets_follow_the_guide() {
++        let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
++        let r = |render: f32, display: f32| Some(render / display);
++        assert!(close(offset(Mode::Auto, r(720.0, 1080.0)), -1.585));
++        assert!(close(offset(Mode::Auto, r(720.0, 1440.0)), -2.0));
++        assert!(close(offset(Mode::Auto, r(720.0, 2160.0)), -2.585));
++        assert!(close(offset(Mode::AutoSoft, r(720.0, 1080.0)), -0.585));
++        assert!(close(offset(Mode::AutoSoft, r(720.0, 1440.0)), -1.0));
++        assert!(close(offset(Mode::AutoSoft, r(720.0, 2160.0)), -1.585));
++        // Without upscaler, or an unusable ratio: nothing.
++        for ratio in [None, Some(0.0), Some(-1.0), Some(f32::NAN), Some(f32::INFINITY)] {
++            assert_eq!(offset(Mode::Auto, ratio), 0.0, "{ratio:?}");
++            assert_eq!(offset(Mode::AutoSoft, ratio), 0.0, "{ratio:?}");
++        }
++        assert_eq!(offset(Mode::Offset(0.5), None), 0.5);
++        assert_eq!(offset(Mode::Offset(f32::NAN), None), 0.0);
++        assert_eq!(offset(Mode::Off, r(720.0, 1080.0)), 0.0);
++    }
++
++    #[test]
++    fn the_offset_adds_to_the_titles_bias_and_clamps() {
++        let own = desc(|w| w[11] = (-0.5f32).to_bits());
++        let (d, v) = apply(own, -1.5);
++        assert_eq!((d.MipLODBias, v), (-2.0, Verdict::Changed));
++        // Everything else is as it was.
++        let mut back = d;
++        back.MipLODBias = own.MipLODBias;
++        assert_eq!(format!("{back:?}"), format!("{own:?}"));
++        let (d, _) = apply(own, -100.0);
++        assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MIN);
++        let (d, _) = apply(own, 100.0);
++        assert_eq!(d.MipLODBias, D3D12_MIP_LOD_BIAS_MAX);
++        let (d, v) = apply(own, 0.0);
++        assert_eq!((d.MipLODBias, v), (-0.5, Verdict::Same));
++        // A bias already at the end the offset pushes towards stays.
++        let at_min = desc(|w| w[11] = (-16.0f32).to_bits());
++        assert_eq!(apply(at_min, -1.0).1, Verdict::Same);
++    }
++
++    #[test]
++    fn the_kinds_kept_keep_the_titles_bias() {
++        let bias = 0.25f32.to_bits();
++        let kept = |d: D3D12_SAMPLER_DESC, why: Verdict| {
++            let (out, v) = apply(d, -2.0);
++            assert_eq!(v, why);
++            assert_eq!(out.MipLODBias, 0.25);
++        };
++        kept(desc(|w| (w[11], w[16]) = (bias, 4)), Verdict::Comparison);
++        kept(desc(|w| (w[11], w[5]) = (bias, 1)), Verdict::Reduction);
++        kept(desc(|w| (w[11], w[5]) = (bias, 2)), Verdict::Reduction);
++        kept(desc(|w| (w[11], w[3]) = (bias, 0)), Verdict::FlatLod);
++        kept(desc(|w| (w[11], w[9], w[10]) = (bias, 3.0f32.to_bits(), 3.0f32.to_bits())), Verdict::FlatLod);
++        kept(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 0)), Verdict::Point);
++        // Point magnification alone, or anisotropic, are biased.
++        assert_eq!(apply(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 1)), -2.0).1, Verdict::Changed);
++        assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
++    }
++
++    /// Off (the default) hands the description back as it came.
++    #[test]
++    fn unset_leaves_the_descriptor_alone() {
++        if mode() != Mode::Off {
++            return; // the environment sets it
++        }
++        for d in [
++            desc(|w| w[11] = (-0.75f32).to_bits()),
++            desc(|w| w[16] = 4),
++            desc(|w| w[3] = 0),
++        ] {
++            assert_eq!(format!("{:?}", adjust(d)), format!("{d:?}"));
++        }
++        assert_eq!(stats().lock().unwrap_or_else(|e| e.into_inner()).total, 0);
++    }
++
++    #[test]
++    fn the_histogram_buckets_the_titles_biases() {
++        let mut s = Stats::default();
++        for (own, v) in [
++            (-2.0, Verdict::Changed),
++            (-1.0, Verdict::Changed),
++            (0.0, Verdict::Same),
++            (0.0, Verdict::Point),
++            (0.4, Verdict::Comparison),
++            (7.0, Verdict::Reduction),
++            (f32::NAN, Verdict::FlatLod),
++        ] {
++            s.add(own, v);
++        }
++        assert_eq!(s.buckets, [1, 1, 0, 3, 1, 0, 1]);
++        assert_eq!((s.total, s.changed, s.same, s.kept), (7, 2, 1, [1, 1, 1, 1]));
++        assert!(s.summary().contains("7 samplers"));
++    }
++
++    #[test]
++    fn set_scale_updates_and_clears_render_ratio() {
++        set_scale(Some(0.6667));
++        assert_eq!(render_ratio(), Some(0.6667));
++        set_scale(Some(0.0));
++        assert_eq!(render_ratio(), None);
++        set_scale(Some(-0.5));
++        assert_eq!(render_ratio(), None);
++        set_scale(Some(f32::NAN));
++        assert_eq!(render_ratio(), None);
++        set_scale(Some(0.5));
++        assert_eq!(render_ratio(), Some(0.5));
++        set_scale(None);
++        assert_eq!(render_ratio(), None);
++    }
++}
+diff --git a/crates/larp-shader/src/emit/mesh_pull.rs b/crates/larp-shader/src/emit/mesh_pull.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/larp-shader/src/emit/mesh_pull.rs
+@@ -0,0 +1,330 @@
++//! Mesh programs on a host without mesh shaders (Polaris). The mesh program is
++//! lowered as a compute program (`lower::with_mesh_as_compute`) that writes each
++//! group's indices and outputs to a block of the root UAV
++//! `u<SLOT_MESH_OUT>` ([`MeshLayout`]); the draw that follows is a plain
++//! triangle list of `primitives * 3` vertices an instance, an instance a group, through the vertex
++//! shader made here, which reads its corner of its primitive from the block and
++//! writes the mesh program's vertex outputs and the primitive outputs the pixel
++//! shader reads (the same for the three corners). A culled primitive's corners
++//! all land on one point outside the clip volume.
++
++use super::bitcode::{Attr, Bin, Term, V, pred};
++use super::container::SigElement;
++use super::shader::{MESH_CULLED, MeshLayout, SLOT_MESH_OUT, Shader};
++use super::{HostShader, HwStage, signature};
++use crate::ShaderError;
++use crate::dxbc::{Container, FourCC, u32_at};
++
++fn sig(c: &Container, fourcc: FourCC) -> Result<Vec<SigElement>, ShaderError> {
++    match c.part(fourcc) {
++        Some(part) => signature(part.data),
++        None => Ok(Vec::new()),
++    }
++}
++
++/// The block layout of the mesh program `mesh` (its usual translation, as
++/// [`HostShader::dxil`]): the same as its compute form writes.
++pub fn mesh_layout(mesh: &[u8]) -> Result<MeshLayout, ShaderError> {
++    let c = Container::parse(mesh)?;
++    let psv = c
++        .part(FourCC::PSV0)
++        .ok_or(ShaderError::Malformed("a mesh program without PSV0"))?
++        .data;
++    let at = |o: usize| -> Result<u32, ShaderError> { Ok(u32_at(psv, 4 + o)?) };
++    let half = |o: usize| -> Result<u32, ShaderError> {
++        let b = psv
++            .get(4 + o..6 + o)
++            .ok_or(ShaderError::Malformed("truncated PSV0"))?;
++        Ok(u32::from(u16::from_le_bytes([b[0], b[1]])))
++    };
++    let (max_vertices, max_primitives) = (half(12)?, half(14)?);
++    let threads = at(36)?;
++    let outputs = sig(&c, FourCC::OSG1)?.len() as u32;
++    let prims = sig(&c, FourCC::PSG1)?.len() as u32;
++    Ok(MeshLayout::new(
++        threads,
++        max_vertices,
++        max_primitives,
++        outputs,
++        prims,
++    ))
++}
++
++/// The vertex shader that draws what the compute form of the mesh program
++/// `mesh` wrote, for the pixel shader `ps` (both translations' containers).
++pub fn mesh_pull_vs(mesh: &[u8], ps: Option<&[u8]>) -> Result<HostShader, ShaderError> {
++    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
++    let layout = mesh_layout(mesh)?;
++    let c = Container::parse(mesh)?;
++    let vertex_outputs = sig(&c, FourCC::OSG1)?;
++    let prim_outputs = sig(&c, FourCC::PSG1)?;
++    let ps_inputs = match ps {
++        Some(ps) => sig(&Container::parse(ps)?, FourCC::ISG1)?,
++        None => Vec::new(),
++    };
++    if vertex_outputs.iter().any(|e| e.row.is_none()) {
++        return Err(unsupported("a mesh vertex output without a register"));
++    }
++    let Some(position) = vertex_outputs
++        .iter()
++        .position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
++    else {
++        return Err(unsupported("a mesh program without a four-component position"));
++    };
++
++    // Outputs: (element, where in the block: vertex or primitive element n, and the
++    // columns the block holds of it). The host checks the link of a vertex shader to the
++    // pixel shader by register: every element the pixel shader reads comes from an output
++    // of its name at its register, of its component type and with all its columns (vkd3d's
++    // `vkd3d_validate_shader_io_signatures`). So the outputs are the pixel shader's
++    // inputs as it declares them, each from the mesh element of its name (the position
++    // and the clip and cull distances among them); the position and distances it does
++    // not read follow them.
++    let mut outputs: Vec<SigElement> = Vec::new();
++    let mut sources: Vec<(bool, u32, u8)> = Vec::new();
++    let find = |name: &str, index: u32| {
++        let at = |list: &Vec<SigElement>| {
++            list.iter().position(|e| e.name.eq_ignore_ascii_case(name) && e.index == index)
++        };
++        at(&vertex_outputs)
++            .map(|n| (false, n))
++            .or_else(|| at(&prim_outputs).map(|n| (true, n)))
++    };
++    for wanted in ps_inputs.iter().filter(|i| i.row.is_some()) {
++        let Some((primitive, n)) = find(&wanted.name, wanted.index) else {
++            // Values the rasterizer makes (primitive id, front face, sample index, ...).
++            if wanted.kind == 0 {
++                return Err(unsupported("a pixel input the mesh program does not write"));
++            }
++            continue;
++        };
++        let from = if primitive { &prim_outputs[n] } else { &vertex_outputs[n] };
++        if primitive && matches!(from.kind, 10 | 30) {
++            continue;
++        }
++        if primitive && from.kind != 0 {
++            return Err(unsupported("a mesh primitive output of a system value"));
++        }
++        let mut e = wanted.clone();
++        e.interp = match (primitive, e.kind, e.comp) {
++            (true, _, _) => 1,
++            (false, 3, _) => 4,
++            (false, _, 9) => 2,
++            _ => 1,
++        };
++        e.usage = (1 << e.cols) - 1;
++        e.half = false;
++        outputs.push(e);
++        sources.push((primitive, n as u32, from.cols));
++    }
++    let mut next = outputs
++        .iter()
++        .filter_map(|o| o.row)
++        .map(|r| r + 1)
++        .max()
++        .unwrap_or(0);
++    for (n, e) in vertex_outputs.iter().enumerate() {
++        let taken = outputs
++            .iter()
++            .any(|o| o.name.eq_ignore_ascii_case(&e.name) && o.index == e.index);
++        if taken || !matches!(e.kind, 3 | 6 | 7) {
++            continue;
++        }
++        let mut e = e.clone();
++        e.interp = if e.kind == 3 { 4 } else { 2 };
++        e.usage = (1 << e.cols) - 1;
++        e.row = Some(next);
++        e.col = 0;
++        next += 1;
++        sources.push((false, n as u32, e.cols));
++        outputs.push(e);
++    }
++
++    let mut s = Shader::new(false);
++    let vid_row = 0;
++    s.inputs = vec![SigElement {
++        name: "SV_VertexID".into(),
++        index: 0,
++        kind: 1,
++        comp: 5,
++        interp: 0,
++        row: Some(vid_row),
++        col: 0,
++        cols: 1,
++        usage: 1,
++        half: false,
++    }, SigElement {
++        name: "SV_InstanceID".into(),
++        index: 0,
++        kind: 2,
++        comp: 5,
++        interp: 0,
++        row: Some(vid_row + 1),
++        col: 0,
++        cols: 1,
++        usage: 1,
++        half: false,
++    }];
++    s.outputs = outputs;
++    let b = s.entry;
++    let i32t = s.t.i32;
++    let k = |s: &mut Shader, v: u32| s.m.i32(v);
++
++    let iu = s.m.undef(i32t);
++    let args = [k(&mut s, 0), k(&mut s, 0), s.m.i8(0), iu];
++    let vid = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
++    // An instance a group: its primitive and the corner of it.
++    let iu = s.m.undef(i32t);
++    let args = [k(&mut s, 1), k(&mut s, 0), s.m.i8(0), iu];
++    let group = s.op(b, "loadInput.i32", Attr::ReadNone, i32t, 4, &args);
++    let three = k(&mut s, 3);
++    let prim = s.m.bin(b, Bin::UDiv, vid, three);
++    let prim3 = s.m.bin(b, Bin::Mul, prim, three);
++    let corner = s.m.bin(b, Bin::Sub, vid, prim3);
++    let bytes = k(&mut s, layout.group_bytes());
++    let block = s.m.bin(b, Bin::Mul, group, bytes);
++
++    let h = s.root_uav_handle(SLOT_MESH_OUT);
++    s.flags |= super::shader::flags::UAVS_EVERY_STAGE;
++    let ret = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
++    let load4 = |s: &mut Shader, at: V, mask: u8| -> V {
++        let (iu, m, align) = (s.m.undef(i32t), s.m.i8(mask), s.m.i32(4));
++        s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[h, at, iu, m, align])
++    };
++
++    let k2 = k(&mut s, 2);
++    let pidx = s.m.bin(b, Bin::Shl, prim, k2);
++    let at = s.m.bin(b, Bin::Add, block, pidx);
++    let word = load4(&mut s, at, 1);
++    let word = s.m.extract(b, word, 0);
++    let cull_bit = k(&mut s, MESH_CULLED);
++    let cull = s.m.bin(b, Bin::And, word, cull_bit);
++    let zero = k(&mut s, 0);
++    let culled = s.m.cmp(b, pred::NE, cull, zero);
++    // acontese-amdlegacy: a culled primitive (one the group did not emit, past its count, or
++    // culled by the program) writes its corner away from the view and reads nothing more: the
++    // waves of the slots past a group's count skip every vertex and primitive read.
++    // Only with `LARP_MESH_PULL_EXIT=1`: measured slower (r66 16.3 fps without, r67 14.9 with).
++    let far = s.m.f32(2.0f32.to_bits());
++    let one = s.m.f32(1.0f32.to_bits());
++    let exit_early = std::env::var("LARP_MESH_PULL_EXIT").is_ok_and(|v| v.trim() == "1");
++    let (gone, live) = if exit_early { (s.m.new_block(), s.m.new_block()) } else { (b, b) };
++    if exit_early {
++        s.m.terminate(b, Term::CondBr(culled, gone, live));
++        let fz = s.m.f32(0);
++        for id in 0..s.outputs.len() {
++            let cols = s.outputs[id].cols;
++            let float = s.outputs[id].comp == 9;
++            for col in 0..cols {
++                let is_position = sources.get(id).is_some_and(|&(primitive, n, _)| !primitive && n as usize == position);
++                let v = match (float, is_position) {
++                    (true, true) => if col == 3 { one } else { far },
++                    (true, false) => fz,
++                    (false, _) => zero,
++                };
++                let name = if float { "storeOutput.f32" } else { "storeOutput.i32" };
++                let args = [k(&mut s, id as u32), k(&mut s, 0), s.m.i8(col), v];
++                s.op(gone, name, Attr::NoUnwind, s.t.void, 5, &args);
++            }
++        }
++        s.m.terminate(gone, Term::Ret);
++    }
++    let b = live;
++    let load4 = |s: &mut Shader, at: V, mask: u8| -> V {
++        let (iu, m, align) = (s.m.undef(i32t), s.m.i8(mask), s.m.i32(4));
++        s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, ret, 139, &[h, at, iu, m, align])
++    };
++    let ten = k(&mut s, 10);
++    let shift = s.m.bin(b, Bin::Mul, corner, ten);
++    let idx = s.m.bin(b, Bin::LShr, word, shift);
++    let mask10 = k(&mut s, 0x3ff);
++    let idx = s.m.bin(b, Bin::And, idx, mask10);
++    // An index past the block's vertices reads vertex 0.
++    let nv = k(&mut s, layout.vertices.max(1));
++    let inside = s.m.cmp(b, pred::IULT, idx, nv);
++    let idx = s.m.select(b, inside, idx, zero);
++
++    let vstride = k(&mut s, layout.vertex_stride());
++    let vplace = s.m.bin(b, Bin::Mul, idx, vstride);
++    let voff = k(&mut s, layout.vertex_offset());
++    let vbase = s.m.bin(b, Bin::Add, block, voff);
++    let vbase = s.m.bin(b, Bin::Add, vbase, vplace);
++    let pstride = k(&mut s, layout.primitive_stride());
++    let pplace = s.m.bin(b, Bin::Mul, prim, pstride);
++    let poff = k(&mut s, layout.primitive_offset());
++    let pbase = s.m.bin(b, Bin::Add, block, poff);
++    let pbase = s.m.bin(b, Bin::Add, pbase, pplace);
++
++    for (id, &(primitive, n, held)) in sources.iter().enumerate() {
++        let base = if primitive { pbase } else { vbase };
++        let fixed = k(&mut s, n * 16);
++        let at = s.m.bin(b, Bin::Add, base, fixed);
++        let cols = s.outputs[id].cols;
++        let float = s.outputs[id].comp == 9;
++        let read = cols.min(held).max(1);
++        let r = load4(&mut s, at, ((1u16 << read) - 1) as u8);
++        for col in 0..cols {
++            // Columns the mesh program does not write: zero.
++            let bits = if col < read { s.m.extract(b, r, u32::from(col)) } else { zero };
++            let mut v = if float {
++                s.m.cast(b, super::bitcode::Cast::Bitcast, bits, s.t.f32)
++            } else {
++                bits
++            };
++            if !primitive && n as usize == position {
++                let away = if col == 3 { one } else { far };
++                v = s.m.select(b, culled, away, v);
++            }
++            let name = if float {
++                "storeOutput.f32"
++            } else {
++                "storeOutput.i32"
++            };
++            let args = [k(&mut s, id as u32), k(&mut s, 0), s.m.i8(col), v];
++            s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
++        }
++    }
++    s.m.terminate(b, Term::Ret);
++    let root_uavs = s.root_uavs.iter().map(|r| r.0).collect();
++    Ok(HostShader {
++        stage: HwStage::Vs,
++        dxil: s.finish(),
++        user_data: Vec::new(),
++        samplers: Vec::new(),
++        static_samplers: Vec::new(),
++        root_cbvs: Vec::new(),
++        root_srvs: Vec::new(),
++        root_uavs,
++        root_indexed_views: Vec::new(),
++        half_views: Vec::new(),
++        half_accesses: 0,
++        constant_reads: Vec::new(),
++        slot_views: Vec::new(),
++        lds_meetings: [0; 2],
++    })
++}
++
++/// Whether the vertex shader `vs` links with the pixel shader `ps` as vkd3d-proton
++/// checks it (`vkd3d_validate_shader_io_signatures`): each pixel input with a register
++/// has an output of its name at that register, of its component type and with its
++/// columns. The first that does not, as text.
++pub fn link_check(vs: &[u8], ps: &[u8]) -> Result<(), String> {
++    let outs = sig(&Container::parse(vs).map_err(|e| e.to_string())?, FourCC::OSG1).map_err(|e| e.to_string())?;
++    let ins = sig(&Container::parse(ps).map_err(|e| e.to_string())?, FourCC::ISG1).map_err(|e| e.to_string())?;
++    let mask = |e: &SigElement| ((1u16 << e.cols) - 1) << e.col;
++    for i in ins.iter().filter(|i| i.row.is_some()) {
++        let Some(o) = outs.iter().find(|o| o.name.eq_ignore_ascii_case(&i.name) && o.index == i.index) else {
++            if i.kind == 0 {
++                return Err(format!("no output for {}{}", i.name, i.index));
++            }
++            continue;
++        };
++        if o.row != i.row || o.comp != i.comp || mask(i) & !mask(o) != 0 {
++            return Err(format!(
++                "{}{}: in row {:?} col {} cols {} comp {}, out row {:?} col {} cols {} comp {}",
++                i.name, i.index, i.row, i.col, i.cols, i.comp, o.row, o.col, o.cols, o.comp
++            ));
++        }
++    }
++    Ok(())
++}
+diff --git a/shaders/replace/wave32_on_64.hlsli b/shaders/replace/wave32_on_64.hlsli
+new file mode 100644
+--- /dev/null
++++ b/shaders/replace/wave32_on_64.hlsli
+@@ -0,0 +1,58 @@
++// wave32_on_64.hlsli: a program written for waves of 32 lanes ([WaveSize(32)]), built without
++// that requirement (LARP_WAVE32_ANY_WAVE, the no-rt builds) so a host of only 64-lane waves
++// (Polaris) runs it. Each half of a 64-lane wave acts as one wave of 32: lane indices, ballots,
++// reads of other lanes, and wave minimums and sums stay inside the lane's half. A group of 32
++// threads fills only the low half; a group of 64 fills both, each half one console wave.
++// Where a wave has 32 lanes the high half is never active and every helper is the intrinsic.
++#ifndef LARP_WAVE32_ON_64_HLSLI
++#define LARP_WAVE32_ON_64_HLSLI
++
++uint larp_w32_half() { return WaveGetLaneIndex() & 32u; }
++bool larp_w32_low() { return WaveGetLaneIndex() < 32u; }
++uint larp_w32_lane() { return WaveGetLaneIndex() & 31u; }
++
++// The active lanes of the lane's half, as the low word of a ballot (the other words 0, as a
++// wave of 32 gives).
++uint4 larp_w32_ballot(bool c)
++{
++    uint4 b = WaveActiveBallot(c);
++    return uint4(larp_w32_low() ? b.x : b.y, 0u, 0u, 0u);
++}
++
++template<typename T> T larp_w32_read_at(T v, uint lane)
++{
++    return WaveReadLaneAt(v, (lane & 31u) + larp_w32_half());
++}
++
++template<typename T> T larp_w32_read_first(T v)
++{
++    return larp_w32_read_at(v, firstbitlow(larp_w32_ballot(true).x));
++}
++
++// The other half's lanes take a value of this half's first active lane, which leaves the
++// half's minimum as it is. When a half has no active lane its result is read by no lane.
++template<typename T> T larp_w32_min(T v)
++{
++    uint4 b = WaveActiveBallot(true);
++    T low_any = WaveReadLaneAt(v, firstbitlow(b.x) & 31u);
++    T high_any = WaveReadLaneAt(v, (firstbitlow(b.y) & 31u) + 32u);
++    T low = WaveActiveMin(larp_w32_low() ? v : low_any);
++    T high = WaveActiveMin(larp_w32_low() ? high_any : v);
++    return larp_w32_low() ? low : high;
++}
++
++template<typename T> T larp_w32_sum(T v)
++{
++    T low = WaveActiveSum(larp_w32_low() ? v : (T)0);
++    T high = WaveActiveSum(larp_w32_low() ? (T)0 : v);
++    return larp_w32_low() ? low : high;
++}
++
++#define WaveGetLaneIndex() larp_w32_lane()
++#define WaveActiveBallot(c) larp_w32_ballot(c)
++#define WaveReadLaneAt(v, lane) larp_w32_read_at(v, lane)
++#define WaveReadLaneFirst(v) larp_w32_read_first(v)
++#define WaveActiveMin(v) larp_w32_min(v)
++#define WaveActiveSum(v) larp_w32_sum(v)
++
++#endif
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -2258,10 +2258,16 @@ pub(crate) fn present(
+                         }
+                     }
+                     Of::Mvfg(context) => {
++                        let bare = hudless.as_ref().filter(|h| {
++                            crate::mvfg::interface_ready() && {
++                                let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
++                                (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
++                            }
++                        });
+                         let frame = crate::mvfg::Frame {
+                             depth: &inputs.copies.depth,
+                             vectors: &inputs.copies.vectors,
+-                            picture: &pictures.kept,
++                            picture: bare.unwrap_or(&pictures.kept),
+                             outputs: &pictures.generated,
+                             size,
+                             format,
+@@ -2272,6 +2278,16 @@ pub(crate) fn present(
+                             reset,
+                         };
+                         failure = context.generate(list, &frame).err();
++                        if let (None, Some(bare)) = (&failure, bare) {
++                            if let Err(why) =
++                                crate::mvfg::interface(list, &pictures.kept, bare, &pictures.generated, size, format)
++                            {
++                                static SAID: AtomicBool = AtomicBool::new(false);
++                                if !SAID.swap(true, Relaxed) {
++                                    tracing::warn!("MVFG frame generation: the interface not put back ({why})");
++                                }
++                            }
++                        }
+                     }
+                 }
+                 let to_show: Vec<_> = pictures
